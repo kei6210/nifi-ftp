@@ -27,3 +27,26 @@ flowchart TD
     F3 -->|seen| T(Terminate)
     F4 -->|get content| F5[PutSFTP]
 ```
+
+## 各プロセッサの設定
+### ExecuteStreamCommand list_ftp
+- Command Path:`/usr/bin/python3`
+- Command Arguments:`/opt/nifi/pipeline/list_ftp.py;--host;${ftp.host};--port;${ftp.port};--user;${ftp.user};--remote-path;${ftp.remote.dir}`
+- Ignore STDIN:`False`
+- Output MIME Type:`application/json`
+- FTP_PASSWORD:`<FTPサーバのパスワード>`※動的プロパティ
+### SplitJson
+- JsonPath Expression:`$[*]`
+### EvaluateJsonPath
+- filename:`$.filename`※動的プロパティ
+- path:`$.path`※動的プロパティ
+- rel_dir:`$.rel_dir`※動的プロパティ
+- status:`$.status`※動的プロパティ
+### RouteOnAttribute
+- new:`${status:equals('new')}`※動的プロパティ
+- seen:`${status:equals('seen')}`※動的プロパティ
+### ExecuteStreamCommand fetch_ftp
+- Command Path:`/usr/bin/python3`
+- Command Arguments:`/opt/nifi/pipeline/fetch_ftp.py;--host;${ftp.host};--port;${ftp.port};--user;${ftp.user};--remote-file;${path}/${filename}`
+- Ignore STDIN:`True`
+- FTP_PASSWORD:`<FTPサーバのパスワード>`※動的プロパティ
