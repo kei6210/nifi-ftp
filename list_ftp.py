@@ -14,6 +14,7 @@ import socket
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 # 終了コードはNiFi側でsuccessや各種failureへ振り分けるために使用する。
@@ -77,6 +78,18 @@ def _nonnegative_int(value: str) -> int:
     return result
 
 
+def _positive_decimal(value: str) -> Decimal:
+    # float丸め誤差を避けるため、argparseが渡す文字列からDecimalへ直接変換する
+    # (floatを経由すると4.1*3600のような計算で境界値を割り込むことがある)。
+    try:
+        result = Decimal(value)
+    except (InvalidOperation, ValueError) as error:
+        raise argparse.ArgumentTypeError("must be a number") from error
+    if not result.is_finite() or result <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return result
+
+
 def _parser() -> argparse.ArgumentParser:
     """コマンドライン引数を定義する。パスワードはFTP_PASSWORDから取得する。"""
     parser = _ArgumentParser(description="Recursively list and track FTP files")
@@ -87,6 +100,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--connect-timeout", type=_positive_float, default=30)
     parser.add_argument("--data-timeout", type=_positive_float, default=30)
     parser.add_argument("--max-depth", type=_nonnegative_int, default=32)
+    parser.add_argument("--mtime-window-hours", type=_positive_decimal, default=None)
     return parser
 
 
@@ -593,6 +607,26 @@ def _records(
     return records
 
 
+def _reference_time() -> int:
+    """mtime-window判定の基準時刻をUTC epoch秒(整数)で1回だけ取得する。"""
+    return int(datetime.now(UTC).timestamp())
+
+
+def _filter_mtime_window(
+    observations: Sequence[dict[str, Any]], reference_time: int, window: Decimal
+) -> list[dict[str, Any]]:
+    """基準時刻からwindow時間以内(境界含む)に更新されたファイルのみ残す。
+
+    未来のmtime(基準時刻より新しい)も差が負になり判定式を自動的に満たすため対象に含める。
+    """
+    window_seconds = window * Decimal(3600)
+    return [
+        observation
+        for observation in observations
+        if Decimal(reference_time - observation["mtime"]) <= window_seconds
+    ]
+
+
 def _run(
     args: argparse.Namespace,
     password: str,
@@ -601,6 +635,10 @@ def _run(
     """接続、機能判定、探索、履歴照合を実行し、終了コードとJSONを返す。"""
     ftp: ftplib.FTP | None = None
     try:
+        # mtime-window-hours指定時のみ、接続前に基準時刻を1回だけ取得する。
+        reference_time = (
+            _reference_time() if args.mtime_window_hours is not None else None
+        )
         try:
             ftp = _connect(args, password)
         except Exception as error:
@@ -644,6 +682,10 @@ def _run(
             _log("listing", error, password)
             return exit_code, None
 
+        if reference_time is not None:
+            observations = _filter_mtime_window(
+                observations, reference_time, args.mtime_window_hours
+            )
         records = _records(observations, history)
         try:
             _validate_entries(records, output=True)
