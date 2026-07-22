@@ -1,6 +1,5 @@
-"""FTP上のファイルを再帰的に列挙し、前回の一覧と照合する。"""
+"""Recursively list FTP files and reconcile them with the previous listing."""
 
-# 型注釈を実行時に即時評価せず、前方参照や型だけの依存を安全に扱う。
 from __future__ import annotations
 
 import argparse
@@ -14,9 +13,9 @@ import socket
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
-# 終了コードはNiFi側でsuccessや各種failureへ振り分けるために使用する。
 EXIT_SUCCESS = 0
 EXIT_INTERNAL_ERROR = 1
 EXIT_NOT_FOUND = 10
@@ -27,38 +26,35 @@ EXIT_HISTORY_ERROR = 13
 _UNSUPPORTED_CODES = {500, 501, 502}
 
 
-# エラーの発生段階を型で区別し、終了コードとログ出力先を決める。
 class _ArgumentError(Exception):
-    pass
+    """Raised instead of argparse's default exit status 2."""
 
 
 class _HistoryError(Exception):
-    pass
+    """Raised when stdin is not a valid schema-v1 listing."""
 
 
 class _CapabilityError(Exception):
-    pass
+    """Raised when a required FTP capability is unavailable or malformed."""
 
 
 class _MetadataError(Exception):
-    pass
+    """Raised when complete metadata cannot be obtained for a file."""
 
 
 class _MaxDepthError(Exception):
-    pass
+    """Raised when traversal would exceed the configured maximum depth."""
 
 
 class _MlsdFallback(Exception):
-    pass
+    """Raised only when the first MLSD command is reported as unsupported."""
 
 
 class _SchemaError(Exception):
-    pass
+    """Raised when generated output violates schema v1."""
 
 
 class _ArgumentParser(argparse.ArgumentParser):
-    """argparseの終了コード2を内部エラー1へ統一する。"""
-
     def error(self, message: str) -> None:
         raise _ArgumentError(message)
 
@@ -66,6 +62,16 @@ class _ArgumentParser(argparse.ArgumentParser):
 def _positive_float(value: str) -> float:
     result = float(value)
     if not math.isfinite(result) or result <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return result
+
+
+def _positive_decimal(value: str) -> Decimal:
+    try:
+        result = Decimal(value)
+    except (InvalidOperation, ValueError) as error:
+        raise argparse.ArgumentTypeError("must be a number") from error
+    if not result.is_finite() or result <= 0:
         raise argparse.ArgumentTypeError("must be greater than zero")
     return result
 
@@ -78,7 +84,6 @@ def _nonnegative_int(value: str) -> int:
 
 
 def _parser() -> argparse.ArgumentParser:
-    """コマンドライン引数を定義する。パスワードはFTP_PASSWORDから取得する。"""
     parser = _ArgumentParser(description="Recursively list and track FTP files")
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, default=21)
@@ -87,13 +92,15 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--connect-timeout", type=_positive_float, default=30)
     parser.add_argument("--data-timeout", type=_positive_float, default=30)
     parser.add_argument("--max-depth", type=_nonnegative_int, default=32)
+    parser.add_argument("--mtime-window-hours", type=_positive_decimal, default=None)
     return parser
 
 
 def _safe_message(error: BaseException, password: str) -> str:
-    """ログを1行に整形し、パスワードが含まれていれば伏せ字にする。"""
     message = str(error).replace("\r", " ").replace("\n", " ")
-    return message.replace(password, "***") if password else message
+    if password:
+        message = message.replace(password, "***")
+    return message
 
 
 def _log(phase: str, error: BaseException, password: str) -> None:
@@ -137,12 +144,11 @@ def _is_comms_error(error: BaseException) -> bool:
 
 
 def _listing_error_code(error: BaseException) -> int | None:
-    """列挙エラーをNiFi側の振り分け用終了コードへ変換する。"""
     if isinstance(error, ftplib.error_perm):
         if _response_code(error) != 550:
             return EXIT_COMMS_FAILURE
-        message = str(error).lower()
-        if any(word in message for word in ("no such", "not exist", "not found")):
+        response = str(error).lower()
+        if any(phrase in response for phrase in ("no such", "not exist", "not found")):
             return EXIT_NOT_FOUND
         return EXIT_PERMISSION_DENIED
     if isinstance(error, (_CapabilityError, _MetadataError)) or _is_comms_error(error):
@@ -151,7 +157,6 @@ def _listing_error_code(error: BaseException) -> int | None:
 
 
 def _disconnect(ftp: ftplib.FTP) -> None:
-    """QUITに失敗してもソケットを閉じる。切断エラーは本処理の結果を変えない。"""
     try:
         ftp.quit()
     except Exception:
@@ -162,7 +167,6 @@ def _disconnect(ftp: ftplib.FTP) -> None:
 
 
 def _connect(args: argparse.Namespace, password: str) -> ftplib.FTP:
-    """FTPへ接続してログインし、制御接続とデータ接続のtimeoutを設定する。"""
     ftp = ftplib.FTP(timeout=args.connect_timeout, encoding="utf-8")
     try:
         ftp.connect(args.host, args.port)
@@ -174,7 +178,7 @@ def _connect(args: argparse.Namespace, password: str) -> ftplib.FTP:
         try:
             ftp.sendcmd("OPTS UTF8 ON")
         except Exception:
-            pass  # UTF-8の有効化を拒否するサーバーでも処理は継続する。
+            pass
         return ftp
     except Exception:
         _disconnect(ftp)
@@ -182,7 +186,6 @@ def _connect(args: argparse.Namespace, password: str) -> ftplib.FTP:
 
 
 def _supports_mlsd(ftp: ftplib.FTP) -> bool:
-    """FEAT応答から、機械可読なMLSD/MLSTを利用できるか判定する。"""
     try:
         response = ftp.sendcmd("FEAT")
     except ftplib.error_perm as error:
@@ -210,7 +213,6 @@ def _join(directory: str, name: str) -> str:
 
 
 def _identifier(path: str, filename: str) -> str:
-    """履歴照合で使用する一意なフルパスを作る。"""
     return posixpath.join(path, filename)
 
 
@@ -227,7 +229,6 @@ def _validate_args(args: argparse.Namespace) -> None:
 
 
 def _validate_common_entry(entry: object, index: int) -> dict[str, Any]:
-    """履歴と出力に共通する必須フィールドと型を検証する。"""
     if not isinstance(entry, dict):
         raise _SchemaError(f"entry {index} must be an object")
     required = ("v", "filename", "path", "rel_dir", "size", "mtime", "status")
@@ -248,11 +249,10 @@ def _validate_common_entry(entry: object, index: int) -> dict[str, Any]:
 
 
 def _validate_entries(entries: object, *, output: bool) -> dict[str, tuple[int, int]]:
-    """JSON一覧を検証し、フルパスから(mtime, size)を引ける履歴に変換する。"""
     if not isinstance(entries, list):
         raise _SchemaError("listing must be a JSON array")
     history: dict[str, tuple[int, int]] = {}
-    previous: str | None = None
+    previous_identifier: str | None = None
     for index, raw_entry in enumerate(entries):
         entry = _validate_common_entry(raw_entry, index)
         identifier = _identifier(entry["path"], entry["filename"])
@@ -282,27 +282,29 @@ def _validate_entries(entries: object, *, output: bool) -> dict[str, tuple[int, 
             raise _SchemaError(f"entry {index} rel_dir is not normalized and relative")
         if entry["status"] not in {"new", "seen"}:
             raise _SchemaError(f"entry {index} status is invalid")
-        if previous is not None and identifier < previous:
+        if previous_identifier is not None and identifier < previous_identifier:
             raise _SchemaError("entries are not sorted by identifier")
-        previous = identifier
+        previous_identifier = identifier
     return history
 
 
 def _load_history(raw: bytes) -> dict[str, tuple[int, int]]:
-    """stdinのUTF-8 JSONを読み、照合用の履歴へ変換する。初回は[]を渡す。"""
     try:
-        return _validate_entries(json.loads(raw.decode("utf-8")), output=False)
+        decoded = raw.decode("utf-8")
+        entries = json.loads(decoded)
+        return _validate_entries(entries, output=False)
     except (UnicodeDecodeError, json.JSONDecodeError, _SchemaError) as error:
         raise _HistoryError(f"invalid history: {error}") from error
 
 
 def _read_stdin() -> bytes:
     buffer = getattr(sys.stdin, "buffer", None)
-    return buffer.read() if buffer is not None else sys.stdin.read().encode("utf-8")
+    if buffer is not None:
+        return buffer.read()
+    return sys.stdin.read().encode("utf-8")
 
 
 def _probe_directory(ftp: ftplib.FTP, path: str) -> str:
-    """CWDを使ってディレクトリか確認し、サーバー上の正規パスを返す。"""
     saved = ftp.pwd()
     try:
         ftp.cwd(path)
@@ -314,17 +316,18 @@ def _probe_directory(ftp: ftplib.FTP, path: str) -> str:
 def _normalize_nlst_entries(
     entries: Sequence[str], target_dir: str, password: str
 ) -> list[tuple[str, str]]:
-    """サーバーごとに異なるNLSTの相対・絶対パス応答を統一する。"""
-    target = _normalize_path(target_dir)
+    normalized_target = _normalize_path(target_dir)
     result: list[tuple[str, str]] = []
     seen: set[str] = set()
     for raw_name in entries:
         if not isinstance(raw_name, str):
             raise _CapabilityError("NLST returned a non-string entry")
-        normalized = _normalize_path(raw_name)
-        if posixpath.isabs(raw_name) and target != "/":
-            prefix = target + "/"
-            if normalized != target and not normalized.startswith(prefix):
+        raw_normalized = _normalize_path(raw_name)
+        if posixpath.isabs(raw_name) and normalized_target != "/":
+            prefix = normalized_target + "/"
+            if raw_normalized != normalized_target and not raw_normalized.startswith(
+                prefix
+            ):
                 _warn(
                     "listing",
                     f"ignoring NLST path outside target: {raw_name}",
@@ -338,12 +341,11 @@ def _normalize_nlst_entries(
             _warn("listing", f"ignoring duplicate NLST basename: {filename}", password)
             continue
         seen.add(filename)
-        result.append((filename, _join(target, filename)))
+        result.append((filename, _join(normalized_target, filename)))
     return result
 
 
 def _nlst_entries(ftp: ftplib.FTP, target_dir: str) -> list[str]:
-    """パス指定NLSTを拒否するサーバーでは対象へ移動して再試行する。"""
     try:
         return ftp.nlst(target_dir)
     except ftplib.error_perm as error:
@@ -368,8 +370,6 @@ def _nlst_entries(ftp: ftplib.FTP, target_dir: str) -> list[str]:
 
 
 class _BinaryMode:
-    """SIZE取得前にTYPE Iを一度だけ送信する。"""
-
     def __init__(self, ftp: ftplib.FTP) -> None:
         self.ftp = ftp
         self.enabled = False
@@ -385,7 +385,6 @@ class _BinaryMode:
 
 
 def _parse_modify(value: str) -> int:
-    """FTPのUTC更新日時をUnix秒へ変換する。小数秒は切り捨てる。"""
     match = re.fullmatch(r"(\d{14})(?:\.\d+)?", value)
     if match is None:
         raise ValueError(f"invalid modify timestamp: {value}")
@@ -411,16 +410,13 @@ def _fetch_modify(ftp: ftplib.FTP, fullpath: str) -> int:
     return _parse_modify(response[4:].strip())
 
 
-def _metadata(
+def _metadata_from_facts(
     ftp: ftplib.FTP,
     fullpath: str,
+    facts: dict[str, str],
     binary: _BinaryMode,
-    facts: dict[str, str] | None = None,
 ) -> tuple[int, int]:
-    """MLSD factsを優先し、不足項目だけSIZE/MDTMで補完する。"""
     try:
-        if facts is None:
-            return _fetch_size(ftp, fullpath, binary), _fetch_modify(ftp, fullpath)
         try:
             size = int(facts["size"])
             if size < 0:
@@ -438,102 +434,53 @@ def _metadata(
         ) from error
 
 
+def _metadata_from_commands(
+    ftp: ftplib.FTP, fullpath: str, binary: _BinaryMode
+) -> tuple[int, int]:
+    try:
+        return _fetch_size(ftp, fullpath, binary), _fetch_modify(ftp, fullpath)
+    except Exception as error:
+        raise _MetadataError(
+            f"metadata retrieval failed for {fullpath}: {error}"
+        ) from error
+
+
+def _relative_dir(root: str, directory: str) -> str:
+    relative = posixpath.relpath(directory, root)
+    return "" if relative == "." else relative
+
+
 def _observation(
     root: str, parent: str, filename: str, size: int, mtime: int
 ) -> dict[str, Any]:
-    relative = posixpath.relpath(parent, root)
     return {
         "filename": filename,
         "path": parent,
-        "rel_dir": "" if relative == "." else relative,
+        "rel_dir": _relative_dir(root, parent),
         "size": size,
         "mtime": mtime,
     }
 
 
-def _traverse(
-    ftp: ftplib.FTP,
-    root: str,
-    max_depth: int,
-    password: str,
-    *,
-    use_mlsd: bool,
+def _traverse_mlsd(
+    ftp: ftplib.FTP, root: str, max_depth: int, password: str
 ) -> list[dict[str, Any]]:
-    """MLSDまたはNLSTを使って再帰探索する共通実装。"""
     observations: list[dict[str, Any]] = []
     visited: set[str] = set()
     binary = _BinaryMode(ftp)
     first_mlsd = True
 
-    def inaccessible(directory: str, error: ftplib.error_perm) -> None:
-        _warn(
-            "traversal",
-            f"skipping inaccessible directory {directory}: {error}",
-            password,
-        )
-
-    def list_directory(
-        directory: str, depth: int
-    ) -> list[tuple[str, str, dict[str, str], str]] | None:
-        """(名前, 種別, facts, フルパス)の一覧を返す。子の550はスキップする。"""
-        nonlocal first_mlsd
-        if not use_mlsd:
-            try:
-                raw_entries = _nlst_entries(ftp, directory)
-            except ftplib.error_perm as error:
-                if depth > 0 and _is_550(error):
-                    inaccessible(directory, error)
-                    return None
-                raise
-            return [
-                (name, "", {}, fullpath)
-                for name, fullpath in _normalize_nlst_entries(
-                    raw_entries, directory, password
-                )
-            ]
-
-        is_first = first_mlsd
-        first_mlsd = False
-        try:
-            raw_entries = list(ftp.mlsd(directory))
-        except ftplib.error_perm as error:
-            code = _response_code(error)
-            if is_first and code in _UNSUPPORTED_CODES:
-                raise _MlsdFallback(str(error)) from error
-            if depth > 0 and _is_550(error):
-                inaccessible(directory, error)
-                return None
-            if code in _UNSUPPORTED_CODES:
-                raise _CapabilityError(
-                    f"MLSD failed after traversal began: {error}"
-                ) from error
-            raise
-
-        entries = []
-        for name, original_facts in raw_entries:
-            if not isinstance(name, str) or not isinstance(original_facts, dict):
-                raise _CapabilityError("MLSD returned a malformed entry")
-            try:
-                facts = {
-                    str(key).lower(): value for key, value in original_facts.items()
-                }
-            except Exception as error:
-                raise _CapabilityError("MLSD returned malformed facts") from error
-            raw_type = facts.get("type")
-            entry_type = raw_type.lower() if isinstance(raw_type, str) else ""
-            if entry_type in {"cdir", "pdir"}:
-                continue
-            if posixpath.basename(name) != name or name in {"", ".", ".."}:
-                raise _CapabilityError(f"MLSD returned an invalid name: {name}")
-            entries.append((name, entry_type, facts, _join(directory, name)))
-        return entries
-
     def visit(directory: str, depth: int, canonical: str | None = None) -> None:
+        nonlocal first_mlsd
         try:
             canonical_path = canonical or _probe_directory(ftp, directory)
         except ftplib.error_perm as error:
             if depth > 0 and _is_550(error):
-                inaccessible(directory, error)
+                _warn(
+                    "traversal",
+                    f"skipping inaccessible directory {directory}: {error}",
+                    password,
+                )
                 return
             raise
         if canonical_path in visited:
@@ -549,30 +496,131 @@ def _traverse(
             )
         visited.add(canonical_path)
 
-        entries = list_directory(directory, depth)
-        if entries is None:
-            return
-        for filename, entry_type, facts, fullpath in entries:
+        is_first = first_mlsd
+        first_mlsd = False
+        try:
+            entries = list(ftp.mlsd(directory))
+        except ftplib.error_perm as error:
+            if is_first and _response_code(error) in _UNSUPPORTED_CODES:
+                raise _MlsdFallback(str(error)) from error
+            if depth > 0 and _is_550(error):
+                _warn(
+                    "traversal",
+                    f"skipping inaccessible directory {directory}: {error}",
+                    password,
+                )
+                return
+            if _response_code(error) in _UNSUPPORTED_CODES:
+                raise _CapabilityError(
+                    f"MLSD failed after traversal began: {error}"
+                ) from error
+            raise
+
+        for returned_name, original_facts in entries:
+            if not isinstance(returned_name, str) or not isinstance(
+                original_facts, dict
+            ):
+                raise _CapabilityError("MLSD returned a malformed entry")
+            try:
+                facts = {
+                    str(key).lower(): value for key, value in original_facts.items()
+                }
+            except Exception as error:
+                raise _CapabilityError("MLSD returned malformed facts") from error
+            raw_type = facts.get("type")
+            entry_type = raw_type.lower() if isinstance(raw_type, str) else ""
+            if entry_type in {"cdir", "pdir"}:
+                continue
+            if posixpath.basename(returned_name) != returned_name or returned_name in {
+                "",
+                ".",
+                "..",
+            }:
+                raise _CapabilityError(
+                    f"MLSD returned an invalid name: {returned_name}"
+                )
+            fullpath = _join(directory, returned_name)
             if entry_type == "file":
-                size, mtime = _metadata(ftp, fullpath, binary, facts)
+                size, mtime = _metadata_from_facts(ftp, fullpath, facts, binary)
+                observations.append(
+                    _observation(root, directory, returned_name, size, mtime)
+                )
+                continue
+            if entry_type == "dir":
+                visit(fullpath, depth + 1)
+                continue
+
+            try:
+                child_canonical = _probe_directory(ftp, fullpath)
+            except ftplib.error_perm as error:
+                if not _is_550(error):
+                    raise
+                size, mtime = _metadata_from_commands(ftp, fullpath, binary)
+                observations.append(
+                    _observation(root, directory, returned_name, size, mtime)
+                )
+            else:
+                visit(fullpath, depth + 1, child_canonical)
+
+    visit(root, 0)
+    return observations
+
+
+def _traverse_nlst(
+    ftp: ftplib.FTP, root: str, max_depth: int, password: str
+) -> list[dict[str, Any]]:
+    observations: list[dict[str, Any]] = []
+    visited: set[str] = set()
+    binary = _BinaryMode(ftp)
+
+    def visit(directory: str, depth: int, canonical: str | None = None) -> None:
+        try:
+            canonical_path = canonical or _probe_directory(ftp, directory)
+        except ftplib.error_perm as error:
+            if depth > 0 and _is_550(error):
+                _warn(
+                    "traversal",
+                    f"skipping inaccessible directory {directory}: {error}",
+                    password,
+                )
+                return
+            raise
+        if canonical_path in visited:
+            _warn(
+                "traversal",
+                f"cycle detected at {directory} ({canonical_path})",
+                password,
+            )
+            return
+        if depth > max_depth:
+            raise _MaxDepthError(
+                f"directory depth {depth} exceeds max-depth {max_depth}: {directory}"
+            )
+        visited.add(canonical_path)
+        try:
+            raw_entries = _nlst_entries(ftp, directory)
+        except ftplib.error_perm as error:
+            if depth > 0 and _is_550(error):
+                _warn(
+                    "traversal",
+                    f"skipping inaccessible directory {directory}: {error}",
+                    password,
+                )
+                return
+            raise
+        entries = _normalize_nlst_entries(raw_entries, directory, password)
+        for filename, fullpath in entries:
+            try:
+                child_canonical = _probe_directory(ftp, fullpath)
+            except ftplib.error_perm as error:
+                if not _is_550(error):
+                    raise
+                size, mtime = _metadata_from_commands(ftp, fullpath, binary)
                 observations.append(
                     _observation(root, directory, filename, size, mtime)
                 )
-            elif entry_type == "dir":
-                visit(fullpath, depth + 1)
             else:
-                # NLSTやtype不明のMLSDではCWDの成否でディレクトリとファイルを判別する。
-                try:
-                    child_canonical = _probe_directory(ftp, fullpath)
-                except ftplib.error_perm as error:
-                    if not _is_550(error):
-                        raise
-                    size, mtime = _metadata(ftp, fullpath, binary)
-                    observations.append(
-                        _observation(root, directory, filename, size, mtime)
-                    )
-                else:
-                    visit(fullpath, depth + 1, child_canonical)
+                visit(fullpath, depth + 1, child_canonical)
 
     visit(root, 0)
     return observations
@@ -581,8 +629,7 @@ def _traverse(
 def _records(
     observations: Sequence[dict[str, Any]], history: dict[str, tuple[int, int]]
 ) -> list[dict[str, Any]]:
-    """現在値を履歴と照合し、new/seenを付与してフルパス順に並べる。"""
-    records = []
+    records: list[dict[str, Any]] = []
     for observation in observations:
         identifier = _identifier(observation["path"], observation["filename"])
         current = (observation["mtime"], observation["size"])
@@ -593,14 +640,31 @@ def _records(
     return records
 
 
+def _reference_time() -> int:
+    return int(datetime.now(UTC).timestamp())
+
+
+def _filter_mtime_window(
+    observations: Sequence[dict[str, Any]], reference_time: int, window: Decimal
+) -> list[dict[str, Any]]:
+    window_seconds = window * Decimal(3600)
+    return [
+        observation
+        for observation in observations
+        if Decimal(reference_time - observation["mtime"]) <= window_seconds
+    ]
+
+
 def _run(
     args: argparse.Namespace,
     password: str,
     history: dict[str, tuple[int, int]],
 ) -> tuple[int, str | None]:
-    """接続、機能判定、探索、履歴照合を実行し、終了コードとJSONを返す。"""
     ftp: ftplib.FTP | None = None
     try:
+        reference_time = (
+            _reference_time() if args.mtime_window_hours is not None else None
+        )
         try:
             ftp = _connect(args, password)
         except Exception as error:
@@ -620,19 +684,19 @@ def _run(
         try:
             if use_mlsd:
                 try:
-                    observations = _traverse(
-                        ftp, args.remote_path, args.max_depth, password, use_mlsd=True
+                    observations = _traverse_mlsd(
+                        ftp, args.remote_path, args.max_depth, password
                     )
                 except _MlsdFallback as error:
                     _warn(
                         "features", f"MLSD unsupported; using NLST: {error}", password
                     )
-                    observations = _traverse(
-                        ftp, args.remote_path, args.max_depth, password, use_mlsd=False
+                    observations = _traverse_nlst(
+                        ftp, args.remote_path, args.max_depth, password
                     )
             else:
-                observations = _traverse(
-                    ftp, args.remote_path, args.max_depth, password, use_mlsd=False
+                observations = _traverse_nlst(
+                    ftp, args.remote_path, args.max_depth, password
                 )
         except _MaxDepthError as error:
             _log("traversal", error, password)
@@ -644,22 +708,27 @@ def _run(
             _log("listing", error, password)
             return exit_code, None
 
+        if reference_time is not None:
+            observations = _filter_mtime_window(
+                observations, reference_time, args.mtime_window_hours
+            )
         records = _records(observations, history)
         try:
             _validate_entries(records, output=True)
         except _SchemaError as error:
             _log("output-schema", error, password)
             return EXIT_INTERNAL_ERROR, None
-        return EXIT_SUCCESS, json.dumps(
-            records, ensure_ascii=False, separators=(",", ":")
-        ) + "\n"
+        return (
+            EXIT_SUCCESS,
+            json.dumps(records, ensure_ascii=False, separators=(",", ":")) + "\n",
+        )
     finally:
         if ftp is not None:
             _disconnect(ftp)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """引数と履歴を検証してFTP一覧処理を実行する。"""
+    """Run recursive FTP listing and history reconciliation."""
     password = os.environ.get("FTP_PASSWORD", "")
     try:
         try:
